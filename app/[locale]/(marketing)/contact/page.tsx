@@ -13,6 +13,9 @@ export default function ContactPage() {
     subject: "",
     message: "",
   });
+  // Anti-spam: render timestamp + honeypot field (see /api/contact)
+  const [startedAt] = useState(() => Date.now());
+  const [honeypot, setHoneypot] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitted, setSubmitted] = useState(false);
   const [error, setError] = useState("");
@@ -35,7 +38,7 @@ export default function ContactPage() {
       const response = await fetch("/api/contact", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(formData),
+        body: JSON.stringify({ ...formData, website: honeypot, startedAt }),
       });
 
       if (!response.ok) {
@@ -196,6 +199,22 @@ export default function ContactPage() {
                 </div>
               ) : (
                 <form onSubmit={handleSubmit} className="space-y-6">
+                  {/* Honeypot: skriveno polje, pravi korisnici ga nikad ne popune */}
+                  <div
+                    aria-hidden="true"
+                    style={{ position: "absolute", left: "-9999px", width: 0, height: 0, overflow: "hidden" }}
+                  >
+                    <label htmlFor="contact-website">Website</label>
+                    <input
+                      id="contact-website"
+                      type="text"
+                      name="website"
+                      tabIndex={-1}
+                      autoComplete="off"
+                      value={honeypot}
+                      onChange={(e) => setHoneypot(e.target.value)}
+                    />
+                  </div>
                   <Input
                     label={t("form.name")}
                     name="name"

@@ -31,6 +31,41 @@ function checkRateLimit(ip: string): boolean {
   return true;
 }
 
+// Minimum time a human needs to fill the form (ms); submissions faster than
+// this, or without the client-side timestamp at all, are bots
+const MIN_FILL_TIME = 4000;
+const MAX_FORM_AGE = 24 * 60 * 60 * 1000;
+
+// Spam signatures seen in the 2026-11-26 bot wave: random-case gibberish
+// names ("QoOQXPJLGhySdIHFmEAGbl") and gmail dot-trick addresses
+// ("k.yl.ie.m.yhr.e.1.2.3.2@gmail.com")
+function looksLikeSpam(name: string, email: string): string | null {
+  const caseTransitions = (name.match(/[a-z][A-Z]/g) || []).length;
+  if (!name.includes(" ") && name.length >= 10 && caseTransitions >= 2) {
+    return "gibberish name";
+  }
+  const [local, domain] = email.split("@");
+  if (
+    (domain === "gmail.com" || domain === "googlemail.com") &&
+    (local.match(/\./g) || []).length >= 3
+  ) {
+    return "gmail dot-trick address";
+  }
+  return null;
+}
+
+// Pretend success so bots don't learn they were filtered
+function silentDrop(reason: string, ip: string) {
+  console.warn(`Contact spam dropped (${reason}) from ${ip}`);
+  return NextResponse.json(
+    {
+      success: true,
+      message: "Hvala na poruci! Odgovorit cemo vam u najkracemu mogucemu roku.",
+    },
+    { status: 200 }
+  );
+}
+
 export async function POST(request: NextRequest) {
   try {
     // Get IP for rate limiting
@@ -48,7 +83,19 @@ export async function POST(request: NextRequest) {
     }
 
     const body = await request.json();
-    const { name, email, subject, message, phone } = body;
+    const { name, email, subject, message, phone, website, startedAt } = body;
+
+    // Honeypot: hidden field real users never see or fill
+    if (website) {
+      return silentDrop("honeypot", ip);
+    }
+
+    // Timing check: the form sends the timestamp of when it was rendered.
+    // Direct API posts have no timestamp; bots fill forms in under a second.
+    const elapsed = Date.now() - Number(startedAt);
+    if (!startedAt || !Number.isFinite(elapsed) || elapsed < MIN_FILL_TIME || elapsed > MAX_FORM_AGE) {
+      return silentDrop("timing", ip);
+    }
 
     // Validate required fields
     if (!name || !email || !subject || !message) {
@@ -64,6 +111,35 @@ export async function POST(request: NextRequest) {
       return NextResponse.json(
         { error: "Invalid email format" },
         { status: 400 }
+      );
+    }
+
+    const spamSignature = looksLikeSpam(name.trim(), email.toLowerCase().trim());
+    if (spamSignature) {
+      return silentDrop(spamSignature, ip);
+    }
+
+    // Cross-instance rate limit via the database (the in-memory map above
+    // only covers a single serverless instance): max 3 submissions per
+    // email per day, max 5 per IP per hour
+    const dayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const hourAgo = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+    const [byEmail, byIp] = await Promise.all([
+      supabase
+        .from("contact_submissions")
+        .select("id", { count: "exact", head: true })
+        .eq("email", email.toLowerCase().trim())
+        .gte("created_at", dayAgo),
+      supabase
+        .from("contact_submissions")
+        .select("id", { count: "exact", head: true })
+        .eq("ip_address", ip)
+        .gte("created_at", hourAgo),
+    ]);
+    if ((byEmail.count ?? 0) >= 3 || (byIp.count ?? 0) >= 5) {
+      return NextResponse.json(
+        { error: "Too many requests. Please wait and try again." },
+        { status: 429 }
       );
     }
 
